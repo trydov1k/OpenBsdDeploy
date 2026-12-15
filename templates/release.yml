@@ -1,0 +1,66 @@
+name: Publish OpenBSD services
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  package:
+    if: '!github.event.release.prerelease'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: Publish portable services
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir bundles
+          for profile in deploy/services/*.json; do
+            name=$(jq -er .name "$profile")
+            project=$(jq -er .project "$profile")
+            asset=$(jq -er .asset "$profile")
+            dll=$(jq -er .dll "$profile")
+            [[ "$name" =~ ^[a-z][a-z0-9_]{0,18}$ ]]
+            [[ "$asset" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.tar\.gz$ ]]
+            test ! -e "bundles/$asset"
+            output=$(mktemp -d)
+            dotnet publish "$project" -c Release --self-contained false -p:UseAppHost=false -o "$output"
+            test -s "$output/$dll"
+            test -s "$output/${dll%.dll}.runtimeconfig.json"
+            tar -C "$output" -czf "bundles/$asset" .
+            (cd bundles && sha256sum "$asset" > "$asset.sha256")
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: services
+          path: bundles/*
+          if-no-files-found: error
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: services
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          for file in *.tar.gz; do
+            if ! gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -Fxq "$file"; then
+              gh release upload "$GITHUB_REF_NAME" "$file"
+            fi
+            gh release download "$GITHUB_REF_NAME" --pattern "$file" --dir verify
+            (cd verify && sha256sum -c "../$file.sha256")
+            if ! gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -Fxq "$file.sha256"; then
+              gh release upload "$GITHUB_REF_NAME" "$file.sha256"
+            fi
+          done
