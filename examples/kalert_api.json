@@ -1,0 +1,10 @@
+{
+  "name": "kalert_api",
+  "kind": "web",
+  "repository": "Code-Brew-Git-Hub/K.Alert",
+  "project": "backend/src/ReminderService.Api/ReminderService.Api.csproj",
+  "dll": "ReminderService.Api.dll",
+  "asset": "kalert-api.tar.gz",
+  "port": 8100,
+  "health": "/health/ready"
+}
