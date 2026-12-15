@@ -97,62 +97,31 @@ class DeploymentTests(unittest.TestCase):
             self.app.unpack(self.archive, self.app.releases)
 
 
-class MigrationTests(unittest.TestCase):
+class ExistingServiceTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        self.enterContext(patch.object(deploy, "SETTINGS", root))
-        self.enterContext(patch.object(deploy, "APPS", root))
-        self.enterContext(patch.object(deploy, "CLI", Path(deploy.__file__)))
-        self.enterContext(patch("deploy.shutil.chown"))
-        self.script = root / "example.py"
-        self.original = ('APP = "example"\nDLL = "Example.Api.dll"\n'
-                         'REPO = "example/project"\nHEALTH = "http://127.0.0.1:5000/health"\n')
-        self.script.write_text(self.original)
-        self.config = root / "example.json"
-        self.config.write_text('{"ASPNETCORE_URLS":"http://127.0.0.1:5000","key":"test"}')
-        self.token = root / "example.token"
-        self.token.write_text("test")
-        release = root / "example/releases/v1.0.0"
-        release.mkdir(parents=True)
-        (release / "Example.Api.dll").touch()
-        self.current = root / "example/current"
-        self.current.symlink_to(release)
-        self.table = self.enterContext(patch("deploy.subprocess.check_output",
-                                            return_value=f"*/5 * * * * python3 {self.script} update"))
-        self.enterContext(patch("deploy.Service.running", return_value=True))
-        self.health = self.enterContext(patch("deploy.Service.healthy", return_value=True))
-        self.run = self.enterContext(patch("deploy.subprocess.run"))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.enterContext(patch.object(deploy, "SETTINGS", self.root))
+        self.enterContext(patch.object(deploy, "APPS", self.root))
+        profile = dict(name="example", repository="org/project", kind="web",
+                       dll="Example.dll", asset="example.tar.gz", port=8080, health="/health")
+        (self.root / "example.legacy.json").write_text(json.dumps(profile))
+        (self.root / "example").mkdir()
 
-    def test_adopt_repeat_and_restore(self):
-        files = [self.config, self.token, self.current]
-        before = [(p.lstat().st_ino, p.lstat().st_mtime_ns) for p in files]
-        deploy.migrate("example", dry_run=True)
-        self.assertEqual(self.original, self.script.read_text())
-        deploy.migrate("example")
-        deploy.migrate("example")
+    def test_existing_paths_and_service_name(self):
         service = deploy.load_service("example")
         self.assertEqual(service.app, "example")
-        self.assertEqual(service.asset, "example.tar.gz")
-        self.assertEqual(service.current, self.current)
-        self.assertEqual(self.script.read_text(), deploy.launcher("example"))
-        compile(self.script.read_text(), "launcher", "exec")
-        self.run.assert_called_once()
-        deploy.migrate("example", restore=True)
-        self.assertEqual(self.original, self.script.read_text())
-        self.assertEqual(before, [(p.lstat().st_ino, p.lstat().st_mtime_ns) for p in files])
-        self.assertFalse((deploy.SETTINGS / "example.legacy.json").exists())
+        self.assertEqual(service.current, self.root / "example/current")
+        self.assertEqual(service.config, self.root / "example.json")
+        self.assertEqual(service.token, self.root / "example.token")
 
-    def test_failed_check_restores_launcher(self):
-        self.health.side_effect = [True, False]
-        with self.assertRaises(RuntimeError):
-            deploy.migrate("example")
-        self.assertEqual(self.original, self.script.read_text())
-        self.assertFalse((deploy.SETTINGS / "example.legacy.json").exists())
-
-    def test_duplicate_cron_rejected(self):
-        self.table.return_value += "\n" + self.table.return_value
-        with self.assertRaises(ValueError):
-            deploy.migrate("example")
-        self.assertEqual(self.original, self.script.read_text())
+    def test_existing_launcher_commands(self):
+        self.enterContext(patch("deploy.os.getuid", return_value=0))
+        for action in ("serve", "update", "token"):
+            method = "set_token" if action == "token" else action
+            with self.subTest(action=action), patch("sys.argv", ["deploy", action, "example"]), \
+                    patch.object(deploy.Service, method, autospec=True) as handler:
+                deploy.main()
+                handler.assert_called_once()
+                self.assertEqual(handler.call_args.args[0].app, "example")
