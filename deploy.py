@@ -1,7 +1,6 @@
 #!/usr/local/bin/python3 -I
 """Manage portable .NET services on OpenBSD."""
 import argparse
-import ast
 import fcntl
 import getpass
 import hashlib
@@ -385,108 +384,6 @@ class Service:
         print(f"{self.profile['name']}  {state}  {version}  {mode}  failed={failed}")
 
 
-def legacy_profile(source, name):
-    """Read the previous installer's literal metadata without executing it."""
-    fields = {}
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    fields[target.id] = node.value.value
-    if fields.get("APP") != name:
-        raise ValueError("Unexpected legacy application name")
-    endpoint = re.fullmatch(r"http://127\.0\.0\.1:(\d+)(/.*)", fields["HEALTH"])
-    if not endpoint:
-        raise ValueError("Expected a loopback health URL")
-    return validate_profile(dict(name=name, repository=fields["REPO"], kind="web",
-                                 dll=fields["DLL"], asset=name + ".tar.gz",
-                                 port=int(endpoint[1]), health=endpoint[2]))
-
-
-def launcher(name):
-    return f"""# OpenBsdDeploy compatibility entry point
-import os
-import sys
-
-if sys.argv[1:] not in (["serve"], ["update"], ["token"], ["list"]):
-    sys.exit("Expected serve, update or token")
-args = [sys.executable, "-I", "{CLI}", sys.argv[1]]
-if sys.argv[1] != "list":
-    args.append("{name}")
-os.execv(sys.executable, args)
-"""
-
-
-def migrate(name, restore=False, dry_run=False):
-    if not NAME.fullmatch(name) or name.startswith("svc_"):
-        raise ValueError("Invalid legacy service name")
-    if (SETTINGS / f"svc_{name}.service.json").exists():
-        raise ValueError("Name already in use")
-    script = SETTINGS / f"{name}.py"
-    backup = SETTINGS / f"{name}.py.original"
-    manifest = SETTINGS / f"{name}.legacy.json"
-    if not script.is_file() or script.is_symlink():
-        raise ValueError("Missing or invalid legacy launcher")
-    shim = launcher(name)
-    original = script.read_text()
-    active = original == shim
-    if active:
-        original = backup.read_text()
-    profile = legacy_profile(original, name)
-    service = Service(profile, legacy=True)
-    with service.lock():
-        if restore:
-            if service.hold.exists():
-                raise ValueError("Updates paused. Resolve rollback before restoring legacy cron")
-            if active:
-                write(script, original, 0o644)
-            manifest.unlink(missing_ok=True)
-            print("Original launcher active:", name)
-            return
-        if not CLI.is_file() or CLI.read_bytes() != Path(__file__).read_bytes():
-            raise ValueError("Install this CLI before migration")
-        if backup.exists() and backup.read_text() != original:
-            raise ValueError("Backup differs from the original launcher")
-        if manifest.exists() and read_profile(manifest) != profile:
-            raise ValueError("Conflicting migration profile")
-        if not service.current.is_symlink():
-            raise ValueError("Missing current symlink")
-        release = service.current.resolve(strict=True)
-        if release.parent != service.releases.resolve() or not (release / service.dll).is_file():
-            raise ValueError("Unexpected active release")
-        env = json.loads(service.config.read_text())
-        if env.get("ASPNETCORE_URLS") != f"http://127.0.0.1:{profile['port']}":
-            raise ValueError("Unexpected binding in application settings")
-        if not service.token.read_text().strip():
-            raise ValueError("Missing release token")
-        table = subprocess.check_output(["crontab", "-l"], text=True)
-        jobs = [line for line in table.splitlines() if not line.lstrip().startswith("#")
-                and f"{script} update" in line]
-        if len(jobs) != 1:
-            raise ValueError("Expected one legacy update job")
-        if not service.running() or not service.healthy():
-            raise RuntimeError("Service is not healthy")
-        if dry_run:
-            print("Ready:", name, release.name)
-            return
-        if not backup.exists():
-            write(backup, original, 0o600)
-        if not manifest.exists():
-            write(manifest, json.dumps(profile, indent=2), 0o644)
-        if not active:
-            try:
-                write(script, shim, 0o644)
-                subprocess.run([sys.executable, "-I", script, "list"], check=True,
-                               stdout=subprocess.DEVNULL)
-                if not service.running() or not service.healthy():
-                    raise RuntimeError("Post-migration check failed")
-            except BaseException:
-                write(script, original, 0o644)
-                manifest.unlink(missing_ok=True)
-                raise
-        print("Managed:", name, release.name)
-
-
 def load_service(name):
     if not NAME.fullmatch(name):
         raise ValueError("Invalid service name")
@@ -500,11 +397,6 @@ def load_service(name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    migration = commands.add_parser("migrate", help="Adopt an existing legacy web service")
-    migration.add_argument("name")
-    options = migration.add_mutually_exclusive_group()
-    options.add_argument("--dry-run", action="store_true")
-    options.add_argument("--restore", action="store_true")
     install = commands.add_parser("install", help="Register service and fetch latest release")
     install.add_argument("profile", type=Path)
     install.add_argument("environment", type=Path)
@@ -521,13 +413,10 @@ def main():
     if os.getuid() != 0:
         raise SystemExit("Run maintenance with doas")
     os.umask(0o022)
-    if args.action in ("install", "migrate"):
+    if args.action == "install":
         with open("/var/run/openbsd-register.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if args.action == "migrate":
-                migrate(args.name, args.restore, args.dry_run)
-            else:
-                register(args.profile, args.environment)
+            register(args.profile, args.environment)
         return
     if args.action == "list" or (args.action == "status" and not args.name):
         names = [p.name[4:-len(".service.json")] for p in SETTINGS.glob("svc_*.service.json")]
@@ -541,8 +430,6 @@ def main():
         return
     service = load_service(args.name)
     with service.lock():
-        if service.legacy and not (SETTINGS / f"{args.name}.legacy.json").exists():
-            raise RuntimeError("Migration was reverted")
         if args.action == "status":
             service.status()
         elif args.action == "token":
