@@ -1,5 +1,5 @@
 #!/usr/local/bin/python3 -I
-"""Manage portable .NET services on OpenBSD."""
+"""Manage static sites and portable .NET services on OpenBSD."""
 import argparse
 import fcntl
 import getpass
@@ -19,6 +19,7 @@ import time
 import urllib.request
 
 SETTINGS = Path("/etc/apps")
+SITES = Path("/var/www/htdocs/deploy")
 APPS = Path("/var/apps")
 CLI = Path("/usr/local/sbin/deploy")
 RCCTL = "/usr/sbin/rcctl"
@@ -34,19 +35,19 @@ def validate_profile(data):
     for key, pattern in {
         "name": NAME.pattern,
         "repository": r"[\w.-]+/[\w.-]+",
-        "dll": r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.dll",
+        **({} if data["kind"] == "static" else {"dll": r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.dll"}),
         "asset": r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.tar\.gz",
     }.items():
         if not isinstance(data[key], str) or not re.fullmatch(pattern, data[key], re.ASCII):
             raise ValueError("Invalid " + key)
-    if data["kind"] == "web":
+    if data["kind"] in ("web", "static"):
         port = data["port"]
         if type(port) is not int or not 1024 <= port <= 65535:
             raise ValueError("Invalid port")
         if not re.fullmatch(r"/[A-Za-z0-9_./-]*", data["health"]):
             raise ValueError("Invalid health path")
     elif data["kind"] != "worker":
-        raise ValueError("Expected web or worker")
+        raise ValueError("Expected web, static or worker")
     return data
 
 
@@ -91,6 +92,32 @@ def register(profile_path, env_path):
     manifest = settings / (app + ".service.json")
     config = settings / (app + ".json")
     rc = Path("/etc/rc.d") / app
+    if profile["kind"] == "static":
+        if env_path is not None:
+            raise ValueError("Static sites do not accept environment files")
+        site = Service(profile)
+        if manifest.exists():
+            if read_profile(manifest) != profile:
+                raise ValueError("Profile mismatch")
+        else:
+            if site.base.exists() or base.exists() or config.exists() or site.token.exists():
+                raise ValueError("Site path collision")
+            for other in settings.glob("svc_*.service.json"):
+                if read_profile(other).get("port") == profile["port"]:
+                    raise ValueError("Port already reserved")
+            settings.mkdir(mode=0o755, exist_ok=True)
+            write(manifest, json.dumps(profile, indent=2), 0o644)
+        site.releases.mkdir(parents=True, exist_ok=True)
+        with site.lock():
+            if not site.token.exists():
+                site.set_token()
+            site.update(force=not site.current.is_symlink())
+            if not site.current.is_symlink() or not site.healthy():
+                raise RuntimeError("Check release assets and httpd configuration")
+            schedule(profile["name"])
+        return
+    if env_path is None:
+        raise ValueError("Environment file required")
     values = json.loads(env_path.read_text()) if not config.exists() else {}
     if not isinstance(values, dict) or not all(
         re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) and isinstance(value, str)
@@ -169,16 +196,17 @@ class Service:
         self.legacy = legacy
         self.profile = profile
         self.app = profile["name"] if legacy else "svc_" + profile["name"]
-        self.base = APPS / self.app
+        self.static = profile["kind"] == "static"
+        self.base = (SITES if self.static else APPS) / self.app
         self.releases = self.base / "releases"
         self.current = self.base / "current"
         self.config = SETTINGS / (self.app + ".json")
         self.token = self.config.with_suffix(".token")
         self.api = "https://api.github.com/repos/" + profile["repository"] + "/releases/"
-        self.dll = profile["dll"]
+        self.dll = profile.get("dll")
         self.asset = profile["asset"]
         self.health = None
-        if profile["kind"] == "web":
+        if profile["kind"] in ("web", "static"):
             self.health = f"http://127.0.0.1:{profile['port']}{profile['health']}"
         self.previous = self.base / ".previous"
         self.hold = self.base / ".hold"
@@ -200,6 +228,8 @@ class Service:
         write(self.token, value, 0o600)
 
     def serve(self):
+        if self.static:
+            raise ValueError("Managed by httpd")
         if os.getuid() == 0:
             raise SystemExit("Refusing to serve as root")
         os.chdir(self.current)
@@ -223,11 +253,16 @@ class Service:
                 shutil.copyfileobj(response, stream)
 
     def unpack(self, archive, target):
+        if self.static:
+            target = target / "public"
+            target.mkdir()
         with tarfile.open(archive, "r:gz") as bundle:
             for member in bundle:
                 path = Path(member.name)
                 if path.is_absolute() or ".." in path.parts:
                     raise ValueError("Invalid archive path")
+                if self.static and any(part.startswith(".") for part in path.parts):
+                    raise ValueError("Hidden site file")
                 if member.isdir():
                     continue
                 if not member.isfile():
@@ -236,6 +271,11 @@ class Service:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 with bundle.extractfile(member) as source, dest.open("xb") as stream:
                     shutil.copyfileobj(source, stream)
+        if self.static:
+            index = target / "index.html"
+            if not index.is_file() or not index.stat().st_size:
+                raise ValueError("Missing index.html")
+            return
         runtime_config = self.dll[:-4] + ".runtimeconfig.json"
         required = [self.dll, runtime_config]
         if self.legacy:
@@ -269,11 +309,26 @@ class Service:
     def switch(self, target):
         link = self.base / ".next"
         link.unlink(missing_ok=True)
-        link.symlink_to(target)
+        link.symlink_to(target.relative_to(self.base) if self.static else target)
         link.replace(self.current)
 
     def activate(self, target):
         old = self.current.resolve(strict=True) if self.current.is_symlink() else None
+        if self.static:
+            self.switch(target)
+            try:
+                if not self.healthy():
+                    raise RuntimeError("Check httpd and site health URL")
+            except BaseException:
+                if old:
+                    self.switch(old)
+                else:
+                    self.current.unlink()
+                raise
+            if old:
+                self.previous.write_text(old.name)
+            print("Active:", target.name)
+            return
         if old and self.running():
             self.service("stop")
         try:
@@ -361,6 +416,8 @@ class Service:
             self.deploy(archive, tag, digest)
 
     def running(self):
+        if self.static:
+            return self.current.is_symlink() and self.healthy()
         result = subprocess.run([RCCTL, "check", self.app], capture_output=True)
         return result.returncode == 0
 
@@ -371,7 +428,11 @@ class Service:
         if not VERSION.fullmatch(version):
             raise ValueError("Invalid previous version")
         target = self.releases / version
-        verify_runtime(target / (self.dll[:-4] + ".runtimeconfig.json"))
+        if self.static:
+            if not (target / "public/index.html").is_file():
+                raise ValueError("Missing rollback site")
+        else:
+            verify_runtime(target / (self.dll[:-4] + ".runtimeconfig.json"))
         self.hold.touch()
         self.activate(target)
         print("Automatic updates paused. Use deploy resume", self.profile["name"])
@@ -399,7 +460,7 @@ def main():
     commands = parser.add_subparsers(dest="action", required=True)
     install = commands.add_parser("install", help="Register service and fetch latest release")
     install.add_argument("profile", type=Path)
-    install.add_argument("environment", type=Path)
+    install.add_argument("environment", type=Path, nargs="?")
     commands.add_parser("list", help="List registered profiles")
     commands.add_parser("status", help="Show process and release state").add_argument("name", nargs="?")
     for action in ("restart", "rollback", "resume", "token", "serve", "update"):
@@ -442,6 +503,8 @@ def main():
         elif args.action == "rollback":
             service.rollback()
         elif args.action == "restart":
+            if service.static:
+                raise ValueError("Static sites are managed by httpd")
             service.service("restart")
             if not service.healthy():
                 raise RuntimeError("Health check failed")
@@ -453,3 +516,4 @@ if __name__ == "__main__":
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError,
             tarfile.TarError, KeyError) as error:
         sys.exit(f"deploy: {error}")
+
