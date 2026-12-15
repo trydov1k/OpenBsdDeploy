@@ -1,0 +1,8 @@
+{
+  "name": "kalert_worker",
+  "kind": "worker",
+  "repository": "Code-Brew-Git-Hub/K.Alert",
+  "project": "backend/src/ReminderService.DeliveryWorker/ReminderService.DeliveryWorker.csproj",
+  "dll": "ReminderService.DeliveryWorker.dll",
+  "asset": "kalert-worker.tar.gz"
+}
