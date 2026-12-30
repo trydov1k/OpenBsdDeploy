@@ -1,5 +1,7 @@
 # Статические сайты на OpenBSD
 
+[English](STATIC.en.md) · **Русский** · [Установка CLI](README.ru.md#установка)
+
 Установите deploy.py по инструкции README. Для static достаточно Python 3.11+, существующего crontab root и httpd с обычным chroot /var/www. Каталог /var/www/htdocs/deploy должен принадлежать root и быть доступен для записи только администратору.
 
 Профиль содержит name, repository, asset, kind (static), port и health. Для имени resume задайте корень httpd /htdocs/deploy/svc_resume/current/public. Используйте отдельный свободный порт на 127.0.0.1. Настройте MIME-типы из /usr/share/misc/mime.types. Проверьте конфигурацию httpd до установки.
